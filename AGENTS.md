@@ -19,7 +19,7 @@ Async Rust single-binary service that turns scheduled LLM prompts (with native p
 - `src/runner.rs` — `AppContext` shared service handle, end-to-end feed execution (`fetch -> prompt -> LLM -> skip/dedupe -> store -> mark_seen -> record_run`), and `RunTracker` per-feed concurrency guard.
 - `src/scheduler.rs` — Dynamic supervisor managing per-feed timezone-aware cron loops that reconcile on config hot-reload.
 - `src/server/` — Axum HTTP server split into `mod.rs` (router), `api.rs` (`/healthz`, `POST /feeds/{id}/run`, `POST /reload`), `feeds.rs` (`/opml.xml`, `/feeds/{id}.xml|.rss`), and `dashboard.rs` + embedded `dashboard.html` (`/`).
-- `src/sources/` — Concurrent (`JoinSet`) pre-fetchers dispatched from `src/sources/mod.rs` (`url.rs`, `rss.rs` with SQLite seen-item filtering, and `html.rs` text cleanup/truncation) with `fail_on_source_error` tolerance.
+- `src/sources/` — Concurrent (`JoinSet`) pre-fetchers dispatched from `src/sources/mod.rs` (`url.rs`, `rss.rs`, `google_reader.rs` with SQLite seen-item filtering and optional `mark_as_read`, and `html.rs` text cleanup/truncation) with `fail_on_source_error` tolerance.
 - `src/store.rs` — SQLite persistence (`rusqlite` bundled, WAL mode) with idempotent schema migrations, `entries` (including `raw_markdown`), `runs`, and `seen_source_items`.
 - `tests/integration.rs` — Loopback HTTP integration tests with mock upstream RSS and LLM endpoints.
 

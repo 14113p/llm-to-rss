@@ -109,6 +109,7 @@ Both `config.yaml` and `feeds/*.yaml` support environment variable expansion bef
 | `defaults.fail_on_source_error` | bool | `true` | Default behavior when a pre-fetcher source fails. Set `false` to warn and continue with remaining sources. |
 | `feeds_dir` | path (optional) | unset | Directory scanned for `*.yaml` / `*.yml` feed files (relative to `config.yaml`). |
 | `providers.<name>` | map | `{}` | Named LLM provider definitions referenced by feeds. |
+| `readers.<name>` | map | `{}` | Optional reusable RSS reader connections (FreshRSS, Miniflux, etc.) referenced by `type: google_reader` sources. |
 | `feeds` | list | `[]` | Optional inline feed definitions (merged with `feeds_dir`). |
 
 #### Provider Configuration (`providers.<name>`)
@@ -123,6 +124,17 @@ Both `config.yaml` and `feeds/*.yaml` support environment variable expansion bef
 | `temperature` | float (optional) | unset | Sampling temperature passed to the provider. |
 | `max_tokens` | integer (optional) | unset | Maximum output tokens (Anthropic defaults to `4096` if unset). |
 | `extra_headers` | map<string, string> | `{}` | Extra HTTP headers sent on every provider request. |
+
+#### Reader Configuration (`readers.<name>`)
+
+Define reusable Google Reader API connections (works with FreshRSS, Miniflux, Tiny Tiny RSS, Inoreader, etc.) so credentials aren't repeated across feed files:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `kind` | enum | `google_reader` | Reader API protocol (currently `google_reader`). |
+| `base_url` | string (required) | — | Reader API root URL (e.g. `"http://freshrss/api/greader.php"` for FreshRSS or `"http://miniflux:8080/greader.php"` for Miniflux). |
+| `username` | string (required) | — | API username (supports `${VAR}`). |
+| `api_password` | string (required) | — | API password (supports `${VAR}`). |
 
 ### Virtual Feed Files (`feeds/*.yaml`)
 
@@ -179,7 +191,7 @@ prompt: |
 | `sources` | list | `[]` | Pre-fetcher sources (`type: rss` or `type: url`) injected before calling the LLM. |
 | `fail_on_source_error` | bool (optional) | `defaults.fail_on_source_error` | If `false`, failed sources are logged and replaced with `[Source unavailable: ...]` instead of aborting the run. |
 | `skip_if_contains` | string (optional) | unset | Suppress publishing an entry when the LLM output contains this substring (e.g. `"NO_UPDATE"`). |
-| `skip_if_no_new_items` | bool | `false` | When `true` and all `only_new: true` RSS sources return zero unseen items, skip the run before calling the LLM. |
+| `skip_if_no_new_items` | bool | `false` | When `true` and all `only_new: true` incremental sources (`rss` / `google_reader`) return zero unseen items, skip the run before calling the LLM. |
 | `deduplicate` | bool | `false` | Skip publishing if the SHA-256 hash of the LLM output matches the previous stored entry. |
 | `max_items` | integer (optional) | `defaults.max_items` | Maximum retained entries in SQLite for this feed. |
 | `run_on_startup` | bool | `false` | Run once immediately when `llm-to-rss serve` starts. |
@@ -196,6 +208,16 @@ prompt: |
   - `url` (required): Target URL.
   - `max_chars` (optional, default `12000`): Maximum characters retained after HTML-to-text cleanup.
   - `headers` (optional): Map of extra HTTP request headers.
+- **`type: google_reader`** (FreshRSS, Miniflux, Tiny Tiny RSS, Inoreader, etc.):
+  - `name` (required): Heading shown in `{{sources}}`.
+  - `reader` (optional): Name of a connection defined under top-level `readers:` in `config.yaml`.
+  - `base_url`, `username`, `api_password` (optional if `reader` is set): Inline connection credentials (override fields from `reader` if both are specified).
+  - `stream` (optional, default `"all"`): Stream to read — `"all"`, `"starred"`, `"category:<name>"`, `"label:<name>"`, `"feed:<url>"`, or a raw Google Reader stream ID (`user/-/...`).
+  - `unread_only` (optional, default `true`): Exclude items already marked read in the reader.
+  - `since_hours` (optional): Only fetch items published within the last N hours.
+  - `limit` (optional, default `25`): Maximum unseen items included per run.
+  - `only_new` (optional, default `true`): Filter out items already processed in previous successful non-dry-run runs via SQLite `seen_source_items`.
+  - `mark_as_read` (optional, default `false`): Mark processed items as read in the remote reader after a successful non-dry-run execution.
 
 ### Template Variables
 

@@ -13,7 +13,7 @@ use crate::error::{AppError, Result};
 use crate::llm::{self, LlmRequest};
 use crate::reload::ConfigHandle;
 use crate::render::{render_entry_html, render_prompt, PromptContext};
-use crate::sources::{fetch_sources, FetchOptions};
+use crate::sources::{fetch_sources, google_reader, FetchOptions, MarkReadBatch};
 use crate::store::{FeedEntry, Store};
 
 const MAX_SEEN_ITEMS_PER_SOURCE: usize = 2_000;
@@ -184,17 +184,25 @@ async fn run_feed_inner(
         retry,
         fail_on_source_error: feed.effective_fail_on_source_error(&config.defaults),
     };
-    let fetched = fetch_sources(client, &feed.id, &feed.sources, store, fetch_opts).await?;
+    let fetched = fetch_sources(
+        client,
+        &feed.id,
+        &feed.sources,
+        &config.readers,
+        store,
+        fetch_opts,
+    )
+    .await?;
 
     if feed.skip_if_no_new_items
-        && fetched.tracked_rss_sources > 0
-        && fetched.new_rss_items.is_empty()
+        && fetched.tracked_incremental_sources > 0
+        && fetched.new_seen_items.is_empty()
     {
         info!(
             feed_id = %feed.id,
-            "skipping feed run because tracked RSS sources have no new items"
+            "skipping feed run because tracked sources have no new items"
         );
-        return Ok(RunOutcome::Skipped("no new RSS source items".to_string()));
+        return Ok(RunOutcome::Skipped("no new source items".to_string()));
     }
 
     let previous_entry = if feed.prompt.contains("{{previous_entry") {
@@ -236,11 +244,15 @@ async fn run_feed_inner(
     if let Some(marker) = &feed.skip_if_contains {
         if !marker.is_empty() && llm_resp.text.contains(marker) {
             if !dry_run {
-                store.mark_source_items_seen(
+                finalize_sources(
+                    client,
+                    store,
                     &feed.id,
-                    &fetched.new_rss_items,
-                    MAX_SEEN_ITEMS_PER_SOURCE,
-                )?;
+                    &fetched.new_seen_items,
+                    &fetched.mark_read_batches,
+                    fetch_opts,
+                )
+                .await?;
             }
             info!(feed_id = %feed.id, marker = %marker, "skipping feed entry due to skip_if_contains match");
             return Ok(RunOutcome::Skipped(format!(
@@ -255,11 +267,15 @@ async fn run_feed_inner(
     if !dry_run && feed.deduplicate {
         if let Some(prev_hash) = store.latest_content_hash(&feed.id)? {
             if prev_hash == content_hash {
-                store.mark_source_items_seen(
+                finalize_sources(
+                    client,
+                    store,
                     &feed.id,
-                    &fetched.new_rss_items,
-                    MAX_SEEN_ITEMS_PER_SOURCE,
-                )?;
+                    &fetched.new_seen_items,
+                    &fetched.mark_read_batches,
+                    fetch_opts,
+                )
+                .await?;
                 info!(feed_id = %feed.id, "skipping duplicate feed output");
                 return Ok(RunOutcome::Skipped("duplicate content hash".to_string()));
             }
@@ -298,10 +314,41 @@ async fn run_feed_inner(
 
     let max_items = feed.effective_max_items(&config.defaults);
     store.insert_entry(&entry, max_items)?;
-    store.mark_source_items_seen(&feed.id, &fetched.new_rss_items, MAX_SEEN_ITEMS_PER_SOURCE)?;
+    finalize_sources(
+        client,
+        store,
+        &feed.id,
+        &fetched.new_seen_items,
+        &fetched.mark_read_batches,
+        fetch_opts,
+    )
+    .await?;
     info!(feed_id = %feed.id, entry_title = %entry.title, "published feed entry");
 
     Ok(RunOutcome::Published(entry))
+}
+
+async fn finalize_sources(
+    client: &Client,
+    store: &Store,
+    feed_id: &str,
+    new_seen_items: &[crate::store::SeenSourceItem],
+    mark_read_batches: &[MarkReadBatch],
+    fetch_opts: FetchOptions,
+) -> Result<()> {
+    store.mark_source_items_seen(feed_id, new_seen_items, MAX_SEEN_ITEMS_PER_SOURCE)?;
+    for batch in mark_read_batches {
+        if let Err(err) = google_reader::mark_items_read(client, batch, fetch_opts).await {
+            warn!(
+                feed_id = %feed_id,
+                base_url = %batch.base_url,
+                count = batch.item_ids.len(),
+                error = %err,
+                "failed to mark Google Reader items as read after run"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Run all enabled feeds concurrently (or sequentially? sequentially avoids hammering rate limits,

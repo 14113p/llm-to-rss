@@ -51,3 +51,11 @@ providers:
     base_url: "http://localhost:11434/v1"
     model: "llama3.2"
     web_search: false
+
+# Optional reusable RSS reader connections (FreshRSS, Miniflux, etc. via Google Reader API)
+# readers:
+#   my_freshrss:
+#     kind: google_reader
+#     base_url: "http://freshrss/api/greader.php"
+#     username: "${FRESHRSS_USER}"
+#     api_password: "${FRESHRSS_API_PASSWORD}"

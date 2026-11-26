@@ -23,6 +23,9 @@ pub struct AppConfig {
     pub feeds_dir: Option<PathBuf>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
+    /// Optional reusable reader connections (e.g. FreshRSS / Miniflux via Google Reader API).
+    #[serde(default)]
+    pub readers: BTreeMap<String, ReaderConfig>,
     #[serde(default)]
     pub feeds: Vec<FeedConfig>,
 }
@@ -148,6 +151,21 @@ impl ProviderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderKind {
+    GoogleReader,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ReaderConfig {
+    #[serde(default = "default_reader_kind")]
+    pub kind: ReaderKind,
+    pub base_url: String,
+    pub username: String,
+    pub api_password: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FeedConfig {
     #[serde(default)]
@@ -240,6 +258,40 @@ pub enum SourceConfig {
         #[serde(default = "default_true")]
         only_new: bool,
     },
+    GoogleReader {
+        name: String,
+        /// Named reader connection from top-level `readers:` in `config.yaml`.
+        #[serde(default)]
+        reader: Option<String>,
+        /// Inline Google Reader API base URL (e.g. `http://freshrss/api/greader.php`). Overrides `reader.base_url`.
+        #[serde(default)]
+        base_url: Option<String>,
+        /// Inline username. Overrides `reader.username`.
+        #[serde(default)]
+        username: Option<String>,
+        /// Inline API password. Overrides `reader.api_password`.
+        #[serde(default)]
+        api_password: Option<String>,
+        /// Stream selector: `"all"` (default), `"starred"`, `"category:<name>"`, `"label:<name>"`,
+        /// `"feed:<url>"`, or a raw Google Reader stream ID (`user/-/...`).
+        #[serde(default = "default_greader_stream")]
+        stream: String,
+        /// Exclude items already marked read in the reader (default: true).
+        #[serde(default = "default_true")]
+        unread_only: bool,
+        /// Only include items published within the last N hours.
+        #[serde(default)]
+        since_hours: Option<u64>,
+        /// Maximum items to include per run (default: 25).
+        #[serde(default)]
+        limit: Option<usize>,
+        /// Filter out items already processed in previous successful runs (default: true).
+        #[serde(default = "default_true")]
+        only_new: bool,
+        /// Mark processed items as read in the remote reader after a successful non-dry-run run (default: false).
+        #[serde(default)]
+        mark_as_read: bool,
+    },
 }
 
 fn default_bind() -> String {
@@ -280,6 +332,14 @@ fn default_retry_base_delay_ms() -> u64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_reader_kind() -> ReaderKind {
+    ReaderKind::GoogleReader
+}
+
+fn default_greader_stream() -> String {
+    "all".to_string()
 }
 
 impl AppConfig {
@@ -332,6 +392,15 @@ impl AppConfig {
             )));
         }
 
+        for (name, reader) in &self.readers {
+            if url::Url::parse(&reader.base_url).is_err() {
+                return Err(AppError::Config(format!(
+                    "reader '{name}' has invalid base_url '{}'",
+                    reader.base_url
+                )));
+            }
+        }
+
         let slug_re = Regex::new(r"^[a-z0-9][a-z0-9_-]*$").expect("valid regex");
         let mut seen_ids = HashSet::new();
 
@@ -372,14 +441,51 @@ impl AppConfig {
                 )));
             }
             for src in &feed.sources {
-                let src_url = match src {
-                    SourceConfig::Url { url, .. } | SourceConfig::Rss { url, .. } => url,
-                };
-                if url::Url::parse(src_url).is_err() {
-                    return Err(AppError::Config(format!(
-                        "feed '{}' has invalid source url '{}'",
-                        feed.id, src_url
-                    )));
+                match src {
+                    SourceConfig::Url { url, .. } | SourceConfig::Rss { url, .. } => {
+                        if url::Url::parse(url).is_err() {
+                            return Err(AppError::Config(format!(
+                                "feed '{}' has invalid source url '{}'",
+                                feed.id, url
+                            )));
+                        }
+                    }
+                    SourceConfig::GoogleReader {
+                        name,
+                        reader,
+                        base_url,
+                        stream,
+                        ..
+                    } => {
+                        let resolved_base = if let Some(reader_name) = reader {
+                            let cfg = self.readers.get(reader_name).ok_or_else(|| {
+                                AppError::Config(format!(
+                                    "feed '{}' source '{}' references unknown reader '{}'",
+                                    feed.id, name, reader_name
+                                ))
+                            })?;
+                            base_url.as_deref().unwrap_or(&cfg.base_url)
+                        } else {
+                            base_url.as_deref().ok_or_else(|| {
+                                AppError::Config(format!(
+                                    "feed '{}' google_reader source '{}' must set either 'reader' or 'base_url'",
+                                    feed.id, name
+                                ))
+                            })?
+                        };
+                        if url::Url::parse(resolved_base).is_err() {
+                            return Err(AppError::Config(format!(
+                                "feed '{}' source '{}' has invalid base_url '{}'",
+                                feed.id, name, resolved_base
+                            )));
+                        }
+                        if stream.trim().is_empty() {
+                            return Err(AppError::Config(format!(
+                                "feed '{}' source '{}' stream cannot be empty",
+                                feed.id, name
+                            )));
+                        }
+                    }
                 }
             }
         }

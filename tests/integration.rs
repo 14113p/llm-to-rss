@@ -10,8 +10,8 @@ use tempfile::tempdir;
 use tokio::net::TcpListener;
 
 use llm_to_rss::config::{
-    AppConfig, DefaultsConfig, FeedConfig, ProviderConfig, ProviderKind, ServerConfig,
-    SourceConfig, StorageConfig,
+    AppConfig, DefaultsConfig, FeedConfig, ProviderConfig, ProviderKind, ReaderConfig, ReaderKind,
+    ServerConfig, SourceConfig, StorageConfig,
 };
 use llm_to_rss::reload::{spawn_config_watcher, ConfigHandle};
 use llm_to_rss::runner::{run_feed, RunOutcome, RunTracker};
@@ -180,6 +180,7 @@ async fn end_to_end_fetch_llm_store_and_http_serve() {
         defaults: DefaultsConfig::default(),
         feeds_dir: None,
         providers,
+        readers: BTreeMap::new(),
         feeds: vec![briefing_feed.clone(), watcher_feed.clone()],
     });
     config.validate().unwrap();
@@ -370,6 +371,7 @@ async fn passes_previous_entry_into_subsequent_prompt() {
         defaults: DefaultsConfig::default(),
         feeds_dir: None,
         providers,
+        readers: BTreeMap::new(),
         feeds: vec![feed.clone()],
     };
 
@@ -507,6 +509,7 @@ async fn tracks_seen_rss_items_across_runs() {
         defaults: DefaultsConfig::default(),
         feeds_dir: None,
         providers,
+        readers: BTreeMap::new(),
         feeds: vec![feed.clone()],
     };
 
@@ -676,6 +679,7 @@ async fn retries_transient_llm_and_source_errors() {
         },
         feeds_dir: None,
         providers,
+        readers: BTreeMap::new(),
         feeds: vec![feed.clone()],
     };
 
@@ -796,6 +800,7 @@ async fn continues_when_fail_on_source_error_is_false() {
         },
         feeds_dir: None,
         providers,
+        readers: BTreeMap::new(),
         feeds: vec![base_feed.clone()],
     };
 
@@ -972,6 +977,7 @@ async fn dashboard_allows_manual_trigger_without_token_and_guards_concurrency() 
         defaults: DefaultsConfig::default(),
         feeds_dir: None,
         providers,
+        readers: BTreeMap::new(),
         feeds: vec![feed],
     });
 
@@ -1075,6 +1081,7 @@ async fn fetches_multiple_sources_concurrently_in_declared_order() {
         &client,
         "order-test",
         &sources,
+        &BTreeMap::new(),
         &store,
         FetchOptions::default(),
     )
@@ -1090,5 +1097,265 @@ async fn fetches_multiple_sources_concurrently_in_declared_order() {
     assert!(
         elapsed < Duration::from_millis(220),
         "expected concurrent fetch under 220ms, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn fetches_google_reader_stream_tracks_seen_and_marks_read() {
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+
+    let marked_read = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let marked_read_clone = Arc::clone(&marked_read);
+
+    let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let prompts_clone = Arc::clone(&seen_prompts);
+
+    let stream_items = Arc::new(std::sync::Mutex::new(vec![json!({
+        "id": "tag:google.com,2005:reader/item/item-1",
+        "title": "FreshRSS Article 1",
+        "published": 1764140400,
+        "canonical": [{ "href": "https://example.com/a1" }],
+        "origin": { "title": "Tech Blog" },
+        "summary": { "content": "<p>First article body.</p>" }
+    })]));
+    let stream_items_clone = Arc::clone(&stream_items);
+
+    let app = Router::new()
+        .route(
+            "/api/greader.php/accounts/ClientLogin",
+            post(|body: String| async move {
+                assert!(body.contains("Email=adam"));
+                assert!(body.contains("Passwd=api-secret"));
+                "SID=adam/1\nLSID=null\nAuth=adam/mock-auth-token\n"
+            }),
+        )
+        .route(
+            "/api/greader.php/reader/api/0/stream/contents/user/-/label/{label}",
+            get(
+                move |axum::extract::Path(label): axum::extract::Path<String>,
+                      headers: HeaderMap,
+                      Query(q): Query<std::collections::HashMap<String, String>>| {
+                    let items = stream_items_clone.lock().unwrap().clone();
+                    async move {
+                        assert_eq!(label, "Tech");
+                        assert_eq!(
+                            headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok()),
+                            Some("GoogleLogin auth=adam/mock-auth-token")
+                        );
+                        assert_eq!(q.get("output").map(String::as_str), Some("json"));
+                        assert_eq!(
+                            q.get("xt").map(String::as_str),
+                            Some("user/-/state/com.google/read")
+                        );
+                        assert!(q.contains_key("ot"));
+                        Json(json!({ "items": items }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/greader.php/reader/api/0/token",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("GoogleLogin auth=adam/mock-auth-token")
+                );
+                "mock-action-token"
+            }),
+        )
+        .route(
+            "/api/greader.php/reader/api/0/edit-tag",
+            post(move |headers: HeaderMap, body: String| {
+                let marked = Arc::clone(&marked_read_clone);
+                async move {
+                    assert_eq!(
+                        headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("GoogleLogin auth=adam/mock-auth-token")
+                    );
+                    assert!(body.contains("T=mock-action-token"));
+                    assert!(body.contains("a=user%2F-%2Fstate%2Fcom.google%2Fread"));
+                    for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+                        if k == "i" {
+                            marked.lock().unwrap().push(v.into_owned());
+                        }
+                    }
+                    "OK"
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let prompts = Arc::clone(&prompts_clone);
+                async move {
+                    let user_msg = body["messages"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|m| m["role"] == "user"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let n = {
+                        let mut p = prompts.lock().unwrap();
+                        p.push(user_msg);
+                        p.len()
+                    };
+                    Json(json!({
+                        "model": "llama3.2",
+                        "choices": [{ "message": { "content": format!("# GReader Digest {n}\n\nSummary {n}") } }]
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "local".to_string(),
+        ProviderConfig {
+            kind: ProviderKind::OpenaiCompatible,
+            model: "llama3.2".to_string(),
+            api_key: None,
+            base_url: Some(format!("http://{addr}/v1")),
+            web_search: false,
+            temperature: None,
+            max_tokens: None,
+            extra_headers: BTreeMap::new(),
+        },
+    );
+
+    let mut readers = BTreeMap::new();
+    readers.insert(
+        "my_freshrss".to_string(),
+        ReaderConfig {
+            kind: ReaderKind::GoogleReader,
+            base_url: format!("http://{addr}/api/greader.php"),
+            username: "adam".to_string(),
+            api_password: "api-secret".to_string(),
+        },
+    );
+
+    let feed = FeedConfig {
+        id: "greader-digest".to_string(),
+        title: "Google Reader Tech Digest".to_string(),
+        description: None,
+        category: None,
+        enabled: true,
+        schedule: "0 7 * * *".to_string(),
+        timezone: Some("UTC".to_string()),
+        provider: "local".to_string(),
+        model: None,
+        web_search: None,
+        system_prompt: None,
+        prompt: "Summarize:\n{{sources}}".to_string(),
+        entry_title_template: None,
+        sources: vec![SourceConfig::GoogleReader {
+            name: "Tech Category".to_string(),
+            reader: Some("my_freshrss".to_string()),
+            base_url: None,
+            username: None,
+            api_password: None,
+            stream: "category:Tech".to_string(),
+            unread_only: true,
+            since_hours: Some(24),
+            limit: Some(20),
+            only_new: true,
+            mark_as_read: true,
+        }],
+        fail_on_source_error: None,
+        skip_if_contains: None,
+        skip_if_no_new_items: true,
+        deduplicate: false,
+        max_items: Some(10),
+        run_on_startup: false,
+    };
+
+    let config = AppConfig {
+        server: ServerConfig::default(),
+        storage: StorageConfig {
+            db_path: dir.path().join("greader.db"),
+        },
+        defaults: DefaultsConfig::default(),
+        feeds_dir: None,
+        providers,
+        readers,
+        feeds: vec![feed.clone()],
+    };
+    config.validate().unwrap();
+
+    let client = Client::builder().no_proxy().build().unwrap();
+    let store = Store::open(&config.storage.db_path).unwrap();
+
+    // 1. Dry-run sees item-1 but does NOT mark it seen or read
+    assert!(matches!(
+        run_feed(&config, &feed, &client, &store, true)
+            .await
+            .unwrap(),
+        RunOutcome::DryRun { .. }
+    ));
+    assert!(marked_read.lock().unwrap().is_empty());
+
+    // 2. Real run publishes, marks item-1 seen in SQLite AND marks it read in FreshRSS
+    assert!(matches!(
+        run_feed(&config, &feed, &client, &store, false)
+            .await
+            .unwrap(),
+        RunOutcome::Published(_)
+    ));
+    assert_eq!(
+        *marked_read.lock().unwrap(),
+        vec!["tag:google.com,2005:reader/item/item-1".to_string()]
+    );
+
+    // 3. Re-running with same stream skips without calling LLM
+    assert!(matches!(
+        run_feed(&config, &feed, &client, &store, false)
+            .await
+            .unwrap(),
+        RunOutcome::Skipped(_)
+    ));
+    assert_eq!(seen_prompts.lock().unwrap().len(), 2);
+
+    // 4. New item arrives -> only item-2 passed to LLM and marked read
+    stream_items.lock().unwrap().push(json!({
+        "id": "tag:google.com,2005:reader/item/item-2",
+        "title": "FreshRSS Article 2",
+        "published": 1764144000,
+        "canonical": [{ "href": "https://example.com/a2" }],
+        "origin": { "title": "Systems Blog" },
+        "summary": { "content": "<p>Second article body.</p>" }
+    }));
+    assert!(matches!(
+        run_feed(&config, &feed, &client, &store, false)
+            .await
+            .unwrap(),
+        RunOutcome::Published(_)
+    ));
+
+    let prompts = seen_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1].contains("FreshRSS Article 1"));
+    assert!(prompts[1].contains("[Tech Blog]"));
+    assert!(prompts[2].contains("FreshRSS Article 2"));
+    assert!(prompts[2].contains("[Systems Blog]"));
+    assert!(!prompts[2].contains("FreshRSS Article 1"));
+    assert_eq!(
+        *marked_read.lock().unwrap(),
+        vec![
+            "tag:google.com,2005:reader/item/item-1".to_string(),
+            "tag:google.com,2005:reader/item/item-2".to_string(),
+        ]
     );
 }
